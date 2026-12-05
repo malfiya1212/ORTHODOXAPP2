@@ -13,3 +13,14 @@
 .externalNativeBuild
 .cxx
 local.properties
+# .NET build output
+**/bin/
+**/obj/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+# Local Android Studio settings
+/.idea/deploymentTargetSelector.xml
+/.idea/markdown.xml
