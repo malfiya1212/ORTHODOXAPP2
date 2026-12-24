@@ -8,9 +8,6 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import com.example.orthodoxapp.security.SignalRManager
 import com.example.orthodoxapp.security.SecurityManager
-import com.example.orthodoxapp.security.PasswordHasher
-import com.example.orthodoxapp.data.network.PaymentInitResponse
-import com.example.orthodoxapp.data.network.PaymentVerificationResponse
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -30,7 +27,10 @@ sealed class ActionState {
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @Suppress("SpellCheckingInspection")
-class FinancialViewModel(private val repository: FinanceRepository) : ViewModel() {
+class FinancialViewModel(
+    private val repository: FinanceRepository,
+    private val onAuthenticated: () -> Unit = {}
+) : ViewModel() {
 
     private val _actionState = MutableStateFlow<ActionState>(ActionState.Idle)
     val actionState: StateFlow<ActionState> = _actionState
@@ -42,53 +42,190 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
     val loginState: StateFlow<LoginState> = _loginState
     val currentRole = MutableStateFlow(UserRole.MEMBER)
     val isDarkMode = MutableStateFlow(false)
-    val currentLanguage = MutableStateFlow(com.example.orthodoxapp.util.Language.ENGLISH)
+    val currentLanguage = MutableStateFlow(
+        com.example.orthodoxapp.util.Language.entries.find {
+            it.code.equals(SecurityManager.getLanguageCode(), ignoreCase = true)
+        } ?: com.example.orthodoxapp.util.Language.ENGLISH
+    )
     
-    private val _exchangeRates = MutableStateFlow<Map<String, Double>>(mapOf("USD" to 110.0, "EUR" to 120.0, "GBP" to 140.0, "ETB" to 1.0))
+    sealed class ExchangeRateStatus {
+        object Loading : ExchangeRateStatus()
+        data class Ready(val source: String, val lastUpdatedUtc: String) : ExchangeRateStatus()
+        data class Unavailable(val message: String) : ExchangeRateStatus()
+    }
+
+    // Never seed hardcoded foreign currency rates; only base ETB (1.0) is known without server rates.
+    private val _exchangeRates = MutableStateFlow<Map<String, Double>>(mapOf("ETB" to 1.0))
     val exchangeRates: StateFlow<Map<String, Double>> = _exchangeRates
+
+    private val _exchangeRateStatus = MutableStateFlow<ExchangeRateStatus>(ExchangeRateStatus.Loading)
+    val exchangeRateStatus: StateFlow<ExchangeRateStatus> = _exchangeRateStatus
 
     fun fetchExchangeRates() {
         viewModelScope.launch {
-            try {
-                val response = repository.getLatestExchangeRates("USD")
-                if (response.isSuccessful) {
-                    response.body()?.let { 
-                        // Cross-calculate ETB if USD is base
-                        val rates = it.rates
-                        val etbRate = rates["ETB"] ?: 115.0
-                        _exchangeRates.value = rates.mapValues { entry -> 
-                            // We want rates relative to ETB for easy multiplication, 
-                            // but the API usually gives rates relative to USD.
-                            // However, in GlobalPaymentScreen, we use enteredAmount * rateToEtb.
-                            // So if USD is base, 1 USD = etbRate ETB.
-                            // If base is USD: USD=1.0 -> ETB=etbRate.
-                            // So enteredAmount (USD) * etbRate = ETB amount.
-                            // Thus, for a currency 'C', its rate to ETB is (1/rate_of_C_in_USD) * etbRate? 
-                            // No, usually API gives 1 USD = X Currency.
-                            // So 1 Currency = 1/X USD = (1/X) * etbRate ETB.
-                            
-                            val rateInUsd = entry.value
-                            (1.0 / rateInUsd) * etbRate
-                        }
-                    }
+            _exchangeRateStatus.value = ExchangeRateStatus.Loading
+            val result = repository.getAuthorizedExchangeRates()
+            if (result.isSuccess) {
+                val allRates = result.getOrThrow()
+                val freshRates = allRates.filter { !it.isStale && it.rateToEtb > 0.0 }
+                val updatedMap = mutableMapOf("ETB" to 1.0)
+                freshRates.forEach { updatedMap[it.currencyCode.uppercase()] = it.rateToEtb }
+                _exchangeRates.value = updatedMap
+
+                val latest = freshRates.firstOrNull()
+                _exchangeRateStatus.value = if (latest != null) {
+                    ExchangeRateStatus.Ready(latest.source, latest.lastUpdatedUtc)
+                } else {
+                    ExchangeRateStatus.Unavailable("No fresh server-authorized foreign exchange rates available.")
                 }
-            } catch (_: Exception) {}
+            } else {
+                _exchangeRates.value = mapOf("ETB" to 1.0)
+                _exchangeRateStatus.value = ExchangeRateStatus.Unavailable(
+                    result.exceptionOrNull()?.message ?: "Unable to fetch authorized exchange rates."
+                )
+            }
         }
     }
     
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing
 
+    sealed class GatewayPaymentState {
+        object Idle : GatewayPaymentState()
+        object Initiating : GatewayPaymentState()
+        data class PendingConfirmation(
+            val receiptNumber: String,
+            val checkoutUrl: String,
+            val provider: String,
+            val amountEtb: java.math.BigDecimal
+        ) : GatewayPaymentState()
+        data class Verified(val receiptNumber: String) : GatewayPaymentState()
+        data class Failed(val message: String) : GatewayPaymentState()
+    }
+
+    private val _gatewayPaymentState = MutableStateFlow<GatewayPaymentState>(GatewayPaymentState.Idle)
+    val gatewayPaymentState: StateFlow<GatewayPaymentState> = _gatewayPaymentState
+
+    fun initiateGatewayPayment(
+        paymentType: String,
+        originalAmount: java.math.BigDecimal,
+        currencyCode: String,
+        churchId: Long,
+        paymentMethod: String,
+        referenceNumber: String?
+    ) {
+        if (_gatewayPaymentState.value is GatewayPaymentState.Initiating) return
+        viewModelScope.launch {
+            _gatewayPaymentState.value = GatewayPaymentState.Initiating
+            val result = repository.initiateGatewayPayment(
+                com.example.orthodoxapp.data.network.GatewayPaymentInitiateRequest(
+                    paymentType = paymentType,
+                    originalAmount = originalAmount,
+                    currencyCode = currencyCode,
+                    churchId = churchId,
+                    memberId = currentUser.value?.id,
+                    paymentMethod = paymentMethod,
+                    referenceNumber = referenceNumber
+                )
+            )
+            if (result.isSuccess) {
+                val init = result.getOrThrow()
+                _gatewayPaymentState.value = GatewayPaymentState.PendingConfirmation(
+                    receiptNumber = init.receiptNumber,
+                    checkoutUrl = init.checkoutUrl,
+                    provider = init.provider,
+                    amountEtb = init.amountEtb
+                )
+            } else {
+                _gatewayPaymentState.value = GatewayPaymentState.Failed(
+                    result.exceptionOrNull()?.message ?: "Could not initiate payment with backend."
+                )
+            }
+        }
+    }
+
+    fun refreshGatewayPaymentStatus(receiptNumber: String) {
+        viewModelScope.launch {
+            val current = _gatewayPaymentState.value
+            val result = repository.getGatewayPaymentStatus(receiptNumber)
+            if (result.isSuccess) {
+                val status = result.getOrThrow()
+                when (status.status.uppercase()) {
+                    "COMPLETED", "SYNCED", "APPROVED" -> {
+                        _gatewayPaymentState.value = GatewayPaymentState.Verified(status.receiptNumber)
+                    }
+                    "FAILED", "CANCELLED", "REVERSED" -> {
+                        _gatewayPaymentState.value = GatewayPaymentState.Failed(
+                            "Payment ${status.status.lowercase()}. No funds were recorded in the ledger."
+                        )
+                    }
+                    else -> {
+                        if (current !is GatewayPaymentState.PendingConfirmation) {
+                            _gatewayPaymentState.value = GatewayPaymentState.PendingConfirmation(
+                                receiptNumber = status.receiptNumber,
+                                checkoutUrl = "",
+                                provider = status.paymentMethod,
+                                amountEtb = status.amountEtb
+                            )
+                        }
+                    }
+                }
+            } else {
+                _gatewayPaymentState.value = GatewayPaymentState.Failed(
+                    result.exceptionOrNull()?.message ?: "Failed to verify payment status."
+                )
+            }
+        }
+    }
+
+    fun resetGatewayPaymentState() {
+        _gatewayPaymentState.value = GatewayPaymentState.Idle
+    }
+
+    sealed class RefreshState {
+        object Idle : RefreshState()
+        object Loading : RefreshState()
+        data class Success(val syncedCount: Int, val message: String) : RefreshState()
+        data class Error(val message: String, val isOffline: Boolean) : RefreshState()
+    }
+
+    private val _refreshState = MutableStateFlow<RefreshState>(RefreshState.Idle)
+    val refreshState: StateFlow<RefreshState> = _refreshState
+
     fun refreshData() {
         viewModelScope.launch {
             _isRefreshing.value = true
-            // Simulate network delay or trigger sync
-            kotlinx.coroutines.delay(1000) 
+            _refreshState.value = RefreshState.Loading
             try {
-                // In a real app, this would be repository.sync()
-                repository.checkInactiveMembers()
-            } catch (_: Exception) {}
-            _isRefreshing.value = false
+                val syncResult = repository.syncPendingQueue()
+                val reconcileResult = repository.reconcileFromServer()
+                fetchExchangeRates()
+                runCatching { repository.checkInactiveMembers() }
+
+                if (reconcileResult.isSuccess && syncResult.transientFailureCount == 0 && syncResult.permanentFailureCount == 0) {
+                    _refreshState.value = RefreshState.Success(
+                        syncedCount = syncResult.syncedCount,
+                        message = if (syncResult.syncedCount > 0)
+                            "Synced ${syncResult.syncedCount} item(s) and refreshed from server."
+                        else
+                            "Data refreshed from server."
+                    )
+                } else {
+                    val errMsg = reconcileResult.exceptionOrNull()?.message
+                        ?: syncResult.summaryMessage()
+                    _refreshState.value = RefreshState.Error(
+                        message = errMsg,
+                        isOffline = syncResult.transientFailureCount > 0 || reconcileResult.isFailure
+                    )
+                }
+            } catch (e: Exception) {
+                _refreshState.value = RefreshState.Error(
+                    message = com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e),
+                    isOffline = e is java.io.IOException
+                )
+            } finally {
+                _isRefreshing.value = false
+            }
         }
     }
 
@@ -97,41 +234,53 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
     }
 
     fun toggleLanguage() {
-        currentLanguage.value = if (currentLanguage.value == com.example.orthodoxapp.util.Language.ENGLISH) 
-            com.example.orthodoxapp.util.Language.AMHARIC 
-        else 
+        val next = if (currentLanguage.value == com.example.orthodoxapp.util.Language.ENGLISH)
+            com.example.orthodoxapp.util.Language.AMHARIC
+        else
             com.example.orthodoxapp.util.Language.ENGLISH
+        setLanguage(next)
     }
 
     fun setLanguage(language: com.example.orthodoxapp.util.Language) {
         currentLanguage.value = language
+        SecurityManager.saveLanguageCode(language.code)
     }
 
-    private val _otpState = MutableStateFlow<String?>(null)
-    private val _isOtpVerified = MutableStateFlow(false)
-    val isOtpVerified: StateFlow<Boolean> = _isOtpVerified
+    // Server-issued single-use reset token returned after backend OTP verification
+    private var _serverResetToken: String? = null
 
-    fun sendOtpToEmail(email: String, onComplete: (Boolean) -> Unit) {
+    fun requestPasswordReset(email: String, onComplete: (Boolean) -> Unit) {
         viewModelScope.launch {
+            _serverResetToken = null
             _actionState.value = ActionState.Loading
-            val otp = (100000..999999).random().toString()
-            _otpState.value = otp
-            val success = com.example.orthodoxapp.util.EmailUtility.sendOtpEmail(email, otp)
-            if (success) {
+            val result = repository.requestPasswordReset(email)
+            if (result.isSuccess) {
                 _actionState.value = ActionState.Idle
+                onComplete(true)
             } else {
-                _actionState.value = ActionState.Error("Failed to send email. Check your connection.")
+                _actionState.value = ActionState.Error(
+                    result.exceptionOrNull()?.message ?: "Failed to request password reset."
+                )
+                onComplete(false)
             }
-            onComplete(success)
         }
     }
 
-    fun verifyOtp(inputOtp: String): Boolean {
-        return if (inputOtp == _otpState.value) {
-            _isOtpVerified.value = true
-            true
-        } else {
-            false
+    fun verifyPasswordResetOtp(email: String, inputOtp: String, onComplete: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            _actionState.value = ActionState.Loading
+            val result = repository.verifyPasswordResetOtp(email, inputOtp)
+            if (result.isSuccess) {
+                _serverResetToken = result.getOrThrow()
+                _actionState.value = ActionState.Idle
+                onComplete(true)
+            } else {
+                _serverResetToken = null
+                _actionState.value = ActionState.Error(
+                    result.exceptionOrNull()?.message ?: "Invalid or expired OTP code."
+                )
+                onComplete(false)
+            }
         }
     }
         
@@ -169,6 +318,38 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
         user?.id?.let { repository.getNotificationsByUser(it) } ?: flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val reminders: StateFlow<List<Reminder>> = currentUser.flatMapLatest { user ->
+        user?.id?.let { repository.getRemindersByUser(it) } ?: flowOf(emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun addReminder(title: String, description: String, dueDate: Long) {
+        viewModelScope.launch {
+            val user = currentUser.value ?: return@launch
+            val churchId = user.churchId ?: 1L
+            val reminder = Reminder(
+                userId = user.id,
+                churchId = churchId,
+                title = title,
+                description = description,
+                dueDate = dueDate,
+                isCompleted = false
+            )
+            repository.insertReminder(reminder)
+        }
+    }
+
+    fun toggleReminderCompleted(reminder: Reminder) {
+        viewModelScope.launch {
+            repository.updateReminder(reminder.copy(isCompleted = !reminder.isCompleted))
+        }
+    }
+
+    fun deleteReminder(reminder: Reminder) {
+        viewModelScope.launch {
+            repository.deleteReminder(reminder)
+        }
+    }
+
     val certificates: StateFlow<List<Certificate>> = currentUser.flatMapLatest { user ->
         user?.id?.let { repository.getCertificatesByUser(it) } ?: flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -177,8 +358,10 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
         viewModelScope.launch {
             _actionState.value = ActionState.Loading
             try {
-                val churchId = currentUser.value?.churchId ?: 1L
-                val issuerId = currentUser.value?.id ?: 1L
+                val churchId = currentUser.value?.churchId
+                    ?: throw IllegalStateException("Assigned churchId is required to issue a certificate.")
+                val issuerId = currentUser.value?.id
+                    ?: throw IllegalStateException("Authenticated user ID is required to issue a certificate.")
                 repository.addCertificate(userId, churchId, title, awardType, description, issuerId)
                 _actionState.value = ActionState.Success
             } catch (e: Exception) {
@@ -189,9 +372,14 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
 
     fun addAsset(name: String, type: String, value: Double, churchId: Long, description: String? = null) {
         viewModelScope.launch {
+            if (name.isBlank() || type.isBlank() || value <= 0.0) {
+                _actionState.value = ActionState.Error("Asset name, type, and a positive valuation are required.")
+                return@launch
+            }
             _actionState.value = ActionState.Loading
             try {
-                repository.addChurchAsset(name, type, value, churchId, description)
+                repository.addChurchAsset(name.trim(), type.trim(), value, churchId, description?.trim())
+                logAudit("ADD_ASSET", "Asset: ${name.trim()} (${type.trim()}) Value=$value ChurchId=$churchId", "church_assets", churchId)
                 _actionState.value = ActionState.Success
             } catch (e: Exception) {
                 _actionState.value = ActionState.Error(e.message ?: "Failed to register asset")
@@ -210,8 +398,12 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
         if (role != null) {
             currentRole.value = role
         }
-        val userId = SecurityManager.getStoredUserId()
+        val userId = SecurityManager.getAuthenticatedUser()?.id ?: SecurityManager.getStoredUserId()
+        val hasToken = !SecurityManager.getAuthToken().isNullOrBlank()
         if (userId != -1L) {
+            if (hasToken) {
+                onAuthenticated()
+            }
             viewModelScope.launch {
                 try {
                     repository.allUsers.first().find { it.id == userId }?.let {
@@ -225,74 +417,30 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
 
     fun login(email: String, passwordRaw: String) {
         viewModelScope.launch {
-            _loginState.value = LoginState.Loading
             val normalizedEmail = email.trim().lowercase()
             val trimmedPassword = passwordRaw.trim()
 
-            val emailCheck = normalizedEmail.replace(" ", "")
-            val passCheck = trimmedPassword.lowercase().replace("@", "")
-            
-            val fallbackRole = when {
-                emailCheck == "superadmin@church.com" && passCheck == "super123" -> "synod_admin"
-                emailCheck == "diocese@church.com" && passCheck == "diocese123" -> "diocese_admin"
-                emailCheck == "church@church.com" && passCheck == "church123" -> "church_admin"
-                else -> null
-            }
-
-            if (fallbackRole != null) {
-                val roleId = when(fallbackRole) {
-                    "synod_admin" -> 1L
-                    "diocese_admin" -> 2L
-                    "church_admin" -> 3L
-                    else -> 6L
-                }
-
-                val seededUser = try { repository.getUserByEmail(normalizedEmail) } catch (_: Exception) { null }
-                val user = seededUser ?: User(
-                    name = (when(fallbackRole) {
-                        "synod_admin" -> "Synod Admin"
-                        "diocese_admin" -> "Diocese Admin"
-                        "church_admin" -> "Church Administrator"
-                        else -> "Member"
-                    }),
-                    email = normalizedEmail,
-                    passwordHash = PasswordHasher.hashPassword(trimmedPassword),
-                    roleId = roleId,
-                    dioceseId = if (roleId == 2L) 1L else null,
-                    churchId = if (roleId in 3L..4L) 1L else null,
-                    role = fallbackRole.uppercase()
-                )
-
-                try { repository.registerUser(user) } catch (_: Exception) {}
-                loginWithUser(user)
+            if (normalizedEmail.isBlank() || trimmedPassword.isBlank()) {
+                _loginState.value = LoginState.Error("Email and password are required.")
                 return@launch
             }
 
-            try {
-                val dbUser = repository.getUserByEmail(normalizedEmail)
-                if (dbUser != null) {
-                    val hashedInput = PasswordHasher.hashPassword(trimmedPassword)
-                    if (dbUser.passwordHash == hashedInput) {
-                        loginWithUser(dbUser)
-                        return@launch
-                    } else {
-                        _loginState.value = LoginState.Error("Incorrect password for $normalizedEmail")
-                        return@launch
-                    }
-                }
-            } catch (e: Exception) {
-                com.example.orthodoxapp.util.ErrorHandler.logError(null, "LOCAL_LOGIN", e, normalizedEmail)
-            }
-
+            _loginState.value = LoginState.Loading
             try {
                 val result = repository.login(normalizedEmail, trimmedPassword)
                 if (result.isSuccess) {
-                    loginWithUser(result.getOrThrow().user)
+                    val auth = result.getOrThrow()
+                    if (auth.token.isBlank()) {
+                        _loginState.value = LoginState.Error("Authentication failed: invalid server token.")
+                        return@launch
+                    }
+                    loginWithSession(auth.user.toUserEntity(), auth.token)
                 } else {
-                    _loginState.value = LoginState.Error("Account ($normalizedEmail) not found. Please register first.")
+                    val message = result.exceptionOrNull()?.message ?: "Invalid email or password."
+                    _loginState.value = LoginState.Error(message)
                 }
             } catch (e: Exception) {
-                _loginState.value = LoginState.Error("Connection error: ${e.message}")
+                _loginState.value = LoginState.Error(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e))
             }
         }
     }
@@ -309,15 +457,14 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
                 _loginState.value = LoginState.Error("Public registration for admin roles is not allowed")
                 return@launch
             }
-            val passwordHash = PasswordHasher.hashPassword(passwordRaw)
             val user = User(
                 name = name,
                 email = email.trim().lowercase(),
-                passwordHash = passwordHash,
+                passwordHash = "",
                 churchId = churchId,
                 customChurchName = customChurchName,
                 role = roleName.uppercase(),
-                roleId = 6L
+                roleId = com.example.orthodoxapp.utils.Constants.ROLE_MEMBER
             )
             
             try {
@@ -329,78 +476,97 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
         }
     }
 
-    fun resetPassword(email: String, newPasswordRaw: String) {
+    fun confirmPasswordReset(email: String, newPasswordRaw: String) {
         viewModelScope.launch {
-            if (!_isOtpVerified.value) {
-                _actionState.value = ActionState.Error("OTP not verified")
+            val resetToken = _serverResetToken
+            if (resetToken.isNullOrBlank()) {
+                _actionState.value = ActionState.Error("Please verify your OTP code first.")
                 return@launch
             }
             _actionState.value = ActionState.Loading
-            try {
-                val dbUser = repository.getUserByEmail(email.trim().lowercase())
-                if (dbUser != null) {
-                    val newHash = PasswordHasher.hashPassword(newPasswordRaw)
-                    repository.updateUser(dbUser.copy(passwordHash = newHash))
-                    _actionState.value = ActionState.Success
-                    _isOtpVerified.value = false // Reset for next time
-                    _otpState.value = null
-                } else {
-                    _actionState.value = ActionState.Error("User not found")
-                }
-            } catch (e: Exception) {
-                _actionState.value = ActionState.Error("Failed to reset password: ${e.message}")
+            val result = repository.confirmPasswordReset(email, resetToken, newPasswordRaw)
+            if (result.isSuccess) {
+                _serverResetToken = null
+                _actionState.value = ActionState.Success
+            } else {
+                _actionState.value = ActionState.Error(
+                    result.exceptionOrNull()?.message ?: "Failed to reset password."
+                )
             }
         }
     }
 
     fun updateUser(user: User) {
         viewModelScope.launch {
-            try {
-                repository.updateUser(user)
-            } catch (e: Exception) {
-                _actionState.value = ActionState.Error(e.message ?: "Failed to update user")
+            _actionState.value = ActionState.Loading
+            val result = repository.updateProfileOnServer(user.name, user.phone)
+            if (result.isSuccess) {
+                val synced = result.getOrThrow()
+                currentUser.value = synced
+                _actionState.value = ActionState.Success
+            } else {
+                _actionState.value = ActionState.Error(
+                    result.exceptionOrNull()?.message ?: "Failed to update profile on server."
+                )
             }
         }
     }
 
-    private fun loginWithUser(user: User) {
+    private fun loginWithSession(user: User, token: String) {
         currentUser.value = user
-        currentRole.value = user.roleId?.let { getRoleFromId(it) } ?: UserRole.MEMBER
-        SecurityManager.authenticate(user, "eyJmock_token_${user.email}")
-        val roleString = when (user.roleId) {
-            1L -> "synod_admin"
-            2L -> "diocese_admin"
-            3L -> "church_admin"
-            else -> "member"
+        currentRole.value = user.roleId?.let { SecurityManager.getRoleFromId(it) } ?: UserRole.MEMBER
+        SecurityManager.authenticate(user, token)
+        if (token.isNotBlank()) {
+            onAuthenticated()
         }
+        val roleString = user.roleId?.let { SecurityManager.getRoleFromId(it)?.name?.lowercase() } ?: "member"
         setRole(roleString)
-        
-        // Auto-award two mock certificates if they have none, so the Certificates Screen is populated
-        viewModelScope.launch {
-            try {
-                val certs = repository.getCertificatesByUser(user.id).first()
-                if (certs.isEmpty()) {
-                    repository.addCertificate(
-                        userId = user.id,
-                        churchId = user.churchId ?: 1L,
-                        title = "Certificate of Spiritual Devotion",
-                        awardType = "SERVICE",
-                        description = "In recognition of outstanding dedication, faithful attendance, and active participation in the holy services of the parish.",
-                        issuerId = 1L
-                    )
-                    repository.addCertificate(
-                        userId = user.id,
-                        churchId = user.churchId ?: 1L,
-                        title = "Sacred Liturgy & Hymnody Training",
-                        awardType = "PROGRAM",
-                        description = "Awarded for completing the ecclesiastical educational course in traditional liturgical hymns and Geez language basics.",
-                        issuerId = 1L
-                    )
-                }
-            } catch (_: Exception) {}
-        }
-        
         _loginState.value = LoginState.Success(roleString)
+    }
+
+    fun issueAuthorizedCertificate(
+        targetUserId: Long,
+        churchId: Long,
+        title: String,
+        awardType: String,
+        description: String
+    ) {
+        viewModelScope.launch {
+            val actor = SecurityManager.getAuthenticatedUser()
+            val allowedRoles = setOf("SYNOD_ADMIN", "DIOCESE_ADMIN", "CHURCH_ADMIN")
+            if (actor == null || actor.role?.uppercase() !in allowedRoles) {
+                _actionState.value = ActionState.Error("Only an authorized church, diocese, or synod administrator can issue certificates.")
+                return@launch
+            }
+            if (title.isBlank() || description.isBlank()) {
+                _actionState.value = ActionState.Error("Certificate title and achievement description are required.")
+                return@launch
+            }
+            _actionState.value = ActionState.Loading
+            try {
+                repository.addCertificate(
+                    userId = targetUserId,
+                    churchId = churchId,
+                    title = title.trim(),
+                    awardType = awardType.trim(),
+                    description = description.trim(),
+                    issuerId = actor.id
+                )
+                repository.insertAuditLog(
+                    AuditLog(
+                        userId = actor.id,
+                        action = "CERTIFICATE_ISSUED",
+                        tableName = "certificates",
+                        recordId = targetUserId,
+                        details = "Issued '$title' ($awardType) for user=$targetUserId, church=$churchId",
+                        timestamp = System.currentTimeMillis()
+                    )
+                )
+                _actionState.value = ActionState.Success
+            } catch (e: Exception) {
+                _actionState.value = ActionState.Error(e.message ?: "Failed to issue certificate.")
+            }
+        }
     }
 
     fun setRole(roleString: String) {
@@ -425,6 +591,7 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
     }
 
     private fun seedInitialData() {
+        if (!com.example.orthodoxapp.BuildConfig.DEBUG) return
         viewModelScope.launch {
             try {
                 val existingUsers = repository.allUsers.first()
@@ -432,27 +599,41 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
                     repository.seedDatabase()
                 }
             } catch (_: Exception) {}
-
-            try {
-                // Ensure all churches in local database have latitude and longitude for Google Maps display
-                val list = repository.allChurches.first()
-                list.forEach { church ->
-                    if (church.latitude == null || church.longitude == null) {
-                        val updated = when (church.name) {
-                            "St. George Cathedral" -> church.copy(latitude = 9.0356, longitude = 38.7525)
-                            "Holy Trinity Cathedral" -> church.copy(latitude = 9.0315, longitude = 38.7628)
-                            "Bole Medhane Alem Cathedral" -> church.copy(latitude = 8.9984, longitude = 38.7885)
-                            else -> {
-                                val lat = 9.03 + (Math.random() - 0.5) * 0.1
-                                val lng = 38.74 + (Math.random() - 0.5) * 0.1
-                                church.copy(latitude = lat, longitude = lng)
-                            }
-                        }
-                        repository.updateChurch(updated)
-                    }
-                }
-            } catch (_: Exception) {}
         }
+    }
+
+    fun registerChurchLocation(churchId: Long, latitude: Double, longitude: Double) {
+        viewModelScope.launch {
+            val actor = SecurityManager.getAuthenticatedUser()
+            val allowedRoles = setOf("SYNOD_ADMIN", "DIOCESE_ADMIN", "CHURCH_ADMIN")
+            if (actor == null || actor.role?.uppercase() !in allowedRoles) {
+                _actionState.value = ActionState.Error("Only an authorized administrator can register church coordinates.")
+                return@launch
+            }
+            if (!isValidCoordinates(latitude, longitude)) {
+                _actionState.value = ActionState.Error("Invalid coordinates. Latitude must be [-90, 90] and longitude [-180, 180].")
+                return@launch
+            }
+            _actionState.value = ActionState.Loading
+            try {
+                val church = repository.allChurches.first().find { it.id == churchId }
+                if (church == null) {
+                    _actionState.value = ActionState.Error("Church not found.")
+                    return@launch
+                }
+                repository.updateChurch(church.copy(latitude = latitude, longitude = longitude))
+                logAudit("CHURCH_LOCATION_UPDATED", "Updated coordinates for church=$churchId ($latitude, $longitude)", "churches", churchId)
+                _actionState.value = ActionState.Success
+            } catch (e: Exception) {
+                _actionState.value = ActionState.Error(e.message ?: "Failed to update church location.")
+            }
+        }
+    }
+
+    companion object {
+        fun isValidCoordinates(latitude: Double, longitude: Double): Boolean =
+            !latitude.isNaN() && !longitude.isNaN() &&
+                latitude in -90.0..90.0 && longitude in -180.0..180.0
     }
 
     val income: StateFlow<List<Income>> = combine(currentUser, currentRole) { user, role ->
@@ -498,17 +679,22 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
     }.flatMapLatest { it }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun addIncome(
-        amount: Double, 
-        source: String, 
-        accountId: Long, 
-        churchId: Long, 
-        category: String? = null, 
-        description: String? = null, 
-        paymentMethod: String? = "Cash", 
+        amount: java.math.BigDecimal,
+        source: String,
+        accountId: Long,
+        churchId: Long,
+        category: String? = null,
+        description: String? = null,
+        paymentMethod: String? = "Cash",
         referenceNumber: String? = null,
-        originalAmount: Double? = null,
+        originalAmount: java.math.BigDecimal? = null,
         originalCurrency: String? = "ETB"
     ) {
+        val actorUserId = currentUser.value?.id
+        if (actorUserId == null) {
+            _actionState.value = ActionState.Error("Authenticated session required to record income.")
+            return
+        }
         val ref = referenceNumber ?: "INC-${System.currentTimeMillis().toString().takeLast(8)}"
         viewModelScope.launch { 
             val targetAccountId = if (accountId == 1L) {
@@ -521,7 +707,7 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
                 churchId, 
                 category ?: "Other", 
                 "PENDING", 
-                currentUser.value?.id ?: 1L, 
+                actorUserId, 
                 description, 
                 paymentMethod, 
                 ref,
@@ -531,13 +717,18 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
         }
     }
 
-    fun addExpense(amount: Double, recipient: String, accountId: Long, churchId: Long, category: String? = "Other", description: String? = null, paymentMethod: String? = "Cash", referenceNumber: String? = null) {
+    fun addExpense(amount: java.math.BigDecimal, recipient: String, accountId: Long, churchId: Long, category: String? = "Other", description: String? = null, paymentMethod: String? = "Cash", referenceNumber: String? = null) {
+        val actorUserId = currentUser.value?.id
+        if (actorUserId == null) {
+            _actionState.value = ActionState.Error("Authenticated session required to record expenses.")
+            return
+        }
         val ref = referenceNumber ?: "EXP-${System.currentTimeMillis().toString().takeLast(8)}"
         viewModelScope.launch { 
             val targetAccountId = if (accountId == 1L) {
                 repository.getAccountsByChurch(churchId).first().firstOrNull()?.id ?: 1L
             } else accountId
-            repository.addExpense(amount, recipient, targetAccountId, churchId, category ?: "Other", "PENDING", currentUser.value?.id ?: 1L, description, paymentMethod, ref) 
+            repository.addExpense(amount, recipient, targetAccountId, churchId, category ?: "Other", "PENDING", actorUserId, description, paymentMethod, ref) 
         }
     }
 
@@ -547,33 +738,35 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
         }
     }
 
-    fun addDiocese(name: String, location: String? = null, bishopName: String? = null, adminName: String? = null, adminEmail: String? = null, adminPassword: String? = null) {
-        viewModelScope.launch { 
+    fun addDiocese(name: String, location: String? = null, @Suppress("UNUSED_PARAMETER") bishopName: String? = null, adminName: String? = null, adminEmail: String? = null, @Suppress("UNUSED_PARAMETER") adminPassword: String? = null) {
+        viewModelScope.launch {
             try {
                 _actionState.value = ActionState.Loading
                 val cleanName = name.trim()
-                val actualAdminEmail = if (adminEmail.isNullOrBlank()) 
-                    "admin.${cleanName.replace(" ", ".").replace("'", "").lowercase()}@church.com" 
+                val actualAdminEmail = if (adminEmail.isNullOrBlank())
+                    "admin.${cleanName.replace(" ", ".").replace("'", "").lowercase()}@church.com"
                     else adminEmail.trim().lowercase()
-                
-                val passwordHash = PasswordHasher.hashPassword(if (adminPassword.isNullOrBlank()) "diocese123" else adminPassword)
-                val adminUser = User(
-                    name = adminName ?: "Admin of $cleanName",
-                    email = actualAdminEmail,
-                    passwordHash = passwordHash,
-                    role = "DIOCESE_ADMIN",
-                    roleId = 2L,
-                    status = "ACTIVE"
+                val created = repository.createManagedAccount(
+                    com.example.orthodoxapp.data.network.CreateAccountRequest(
+                        name = adminName?.takeIf { it.isNotBlank() } ?: "Admin of $cleanName",
+                        email = actualAdminEmail,
+                        roleId = com.example.orthodoxapp.utils.Constants.ROLE_DIOCESE_ADMIN
+                    )
                 )
-                repository.addOrganizationWithAdmin("Diocese", cleanName, location ?: "", null, adminUser)
-                _actionState.value = ActionState.Success
+                if (created.isSuccess) {
+                    val resp = created.getOrThrow()
+                    repository.addOrganizationWithAdmin("Diocese", cleanName, location ?: "", null, resp.user.toUserEntity())
+                    _actionState.value = ActionState.Success
+                } else {
+                    _actionState.value = ActionState.Error(created.exceptionOrNull()?.message ?: "Failed to create diocese admin account")
+                }
             } catch (e: Exception) {
                 _actionState.value = ActionState.Error(e.message ?: "Failed to add diocese")
             }
         }
     }
 
-    fun addChurch(name: String, location: String, dioceseId: Long, adminName: String? = null, adminEmail: String? = null, adminPassword: String? = null) {
+    fun addChurch(name: String, location: String, dioceseId: Long, adminName: String? = null, adminEmail: String? = null, @Suppress("UNUSED_PARAMETER") adminPassword: String? = null) {
         viewModelScope.launch {
             _actionState.value = ActionState.Loading
             try {
@@ -581,19 +774,21 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
                 val actualAdminEmail = if (adminEmail.isNullOrBlank())
                     "admin.${cleanName.replace(" ", ".").replace("'", "").lowercase()}@church.com"
                     else adminEmail.trim().lowercase()
-                
-                val passwordHash = PasswordHasher.hashPassword(if (adminPassword.isNullOrBlank()) "church123" else adminPassword)
-                val adminUser = User(
-                    name = adminName ?: "Admin of $cleanName",
-                    email = actualAdminEmail,
-                    passwordHash = passwordHash,
-                    role = "CHURCH_ADMIN",
-                    roleId = 3L,
-                    dioceseId = dioceseId,
-                    status = "ACTIVE"
+                val created = repository.createManagedAccount(
+                    com.example.orthodoxapp.data.network.CreateAccountRequest(
+                        name = adminName?.takeIf { it.isNotBlank() } ?: "Admin of $cleanName",
+                        email = actualAdminEmail,
+                        roleId = com.example.orthodoxapp.utils.Constants.ROLE_CHURCH_ADMIN,
+                        dioceseId = dioceseId
+                    )
                 )
-                repository.addOrganizationWithAdmin("Church", cleanName, location, dioceseId, adminUser)
-                _actionState.value = ActionState.Success
+                if (created.isSuccess) {
+                    val resp = created.getOrThrow()
+                    repository.addOrganizationWithAdmin("Church", cleanName, location, dioceseId, resp.user.toUserEntity())
+                    _actionState.value = ActionState.Success
+                } else {
+                    _actionState.value = ActionState.Error(created.exceptionOrNull()?.message ?: "Failed to create church admin account")
+                }
             } catch (e: Exception) {
                 _actionState.value = ActionState.Error(e.message ?: "Failed to add church")
             }
@@ -607,7 +802,7 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
         churchLocation: String?,
         adminName: String? = null,
         adminEmail: String? = null,
-        adminPassword: String? = null
+        @Suppress("UNUSED_PARAMETER") adminPassword: String? = null
     ) {
         viewModelScope.launch {
             _actionState.value = ActionState.Loading
@@ -617,42 +812,49 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
                     "admin.${cleanDioceseName.replace(" ", ".").replace("'", "").lowercase()}@church.com"
                     else adminEmail.trim().lowercase()
 
-                val passwordHash = PasswordHasher.hashPassword(if (adminPassword.isNullOrBlank()) "diocese123" else adminPassword)
-                val adminUser = User(
-                    name = adminName ?: "Admin of $cleanDioceseName",
-                    email = actualAdminEmail,
-                    passwordHash = passwordHash,
-                    role = "CHURCH_ADMIN",
-                    roleId = 3L,
-                    status = "ACTIVE"
+                val created = repository.createManagedAccount(
+                    com.example.orthodoxapp.data.network.CreateAccountRequest(
+                        name = adminName?.takeIf { it.isNotBlank() } ?: "Admin of $cleanDioceseName",
+                        email = actualAdminEmail,
+                        roleId = com.example.orthodoxapp.utils.Constants.ROLE_CHURCH_ADMIN
+                    )
                 )
-                repository.addDioceseWithChurchAndAdmin(
-                    dioceseName = cleanDioceseName,
-                    dioceseLocation = dioceseLocation,
-                    churchName = churchName,
-                    churchLocation = churchLocation,
-                    admin = adminUser
-                )
-                _actionState.value = ActionState.Success
+                if (created.isSuccess) {
+                    val resp = created.getOrThrow()
+                    repository.addDioceseWithChurchAndAdmin(
+                        dioceseName = cleanDioceseName,
+                        dioceseLocation = dioceseLocation,
+                        churchName = churchName,
+                        churchLocation = churchLocation,
+                        admin = resp.user.toUserEntity()
+                    )
+                    _actionState.value = ActionState.Success
+                } else {
+                    _actionState.value = ActionState.Error(created.exceptionOrNull()?.message ?: "Failed to create admin account")
+                }
             } catch (e: Exception) {
                 _actionState.value = ActionState.Error(e.message ?: "Failed to add combined diocese/church")
             }
         }
     }
 
-
     fun addUser(name: String, email: String, roleId: Long, churchId: Long? = null, dioceseId: Long? = null) {
         viewModelScope.launch {
-            val user = User(
-                name = name,
-                email = email,
-                passwordHash = PasswordHasher.hashPassword("default123"),
-                churchId = churchId,
-                dioceseId = dioceseId,
-                role = getRoleFromId(roleId).name,
-                roleId = roleId
+            _actionState.value = ActionState.Loading
+            val created = repository.createManagedAccount(
+                com.example.orthodoxapp.data.network.CreateAccountRequest(
+                    name = name.trim(),
+                    email = email.trim().lowercase(),
+                    roleId = roleId,
+                    churchId = churchId,
+                    dioceseId = dioceseId
+                )
             )
-            repository.registerUser(user)
+            if (created.isSuccess) {
+                _actionState.value = ActionState.Success
+            } else {
+                _actionState.value = ActionState.Error(created.exceptionOrNull()?.message ?: "Failed to create user account")
+            }
         }
     }
 
@@ -664,34 +866,99 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
         }
     }
 
-    fun approveIncome(incomeId: Long) {
-        viewModelScope.launch { repository.approveIncome(incomeId, currentUser.value?.id ?: 1L) }
+    private val _serverTotals = MutableStateFlow<com.example.orthodoxapp.data.network.ApprovedTotalsResponseDto?>(null)
+    val serverTotals: StateFlow<com.example.orthodoxapp.data.network.ApprovedTotalsResponseDto?> = _serverTotals
+
+    fun fetchServerApprovedTotals(currency: String = "ETB") {
+        viewModelScope.launch {
+            val result = repository.getServerApprovedTotals(currency)
+            if (result.isSuccess) {
+                _serverTotals.value = result.getOrThrow()
+            }
+        }
     }
 
-    fun approveExpense(expenseId: Long) {
-        viewModelScope.launch { repository.approveExpense(expenseId, currentUser.value?.id ?: 1L) }
+    fun approveIncome(incomeId: Long) {
+        viewModelScope.launch {
+            _actionState.value = ActionState.Loading
+            val result = repository.approveIncome(incomeId, currentUser.value?.id ?: 1L)
+            if (result.isSuccess) {
+                _actionState.value = ActionState.Success
+            } else {
+                _actionState.value = ActionState.Error(
+                    result.exceptionOrNull()?.message ?: "Failed to approve income."
+                )
+            }
+        }
+    }
+
+    fun rejectIncome(incomeId: Long, reason: String = "Rejected by reviewer") {
+        viewModelScope.launch {
+            _actionState.value = ActionState.Loading
+            val result = repository.rejectIncome(incomeId, currentUser.value?.id ?: 1L, reason)
+            if (result.isSuccess) {
+                _actionState.value = ActionState.Success
+            } else {
+                _actionState.value = ActionState.Error(
+                    result.exceptionOrNull()?.message ?: "Failed to reject income."
+                )
+            }
+        }
     }
 
     fun addEmployee(fullName: String, role: String, churchId: Long, salary: Double, phone: String? = null) {
         viewModelScope.launch {
-            repository.addEmployee(fullName, role, churchId, salary, phone)
+            if (fullName.isBlank() || role.isBlank() || salary <= 0.0) {
+                _actionState.value = ActionState.Error("Personnel name, role, and a positive salary are required.")
+                return@launch
+            }
+            _actionState.value = ActionState.Loading
+            try {
+                repository.addEmployee(fullName.trim(), role.trim(), churchId, salary, phone?.trim())
+                logAudit("ADD_EMPLOYEE", "Employee: ${fullName.trim()} Role=${role.trim()} ChurchId=$churchId", "employees", churchId)
+                _actionState.value = ActionState.Success
+            } catch (e: Exception) {
+                _actionState.value = ActionState.Error(e.message ?: "Failed to register personnel")
+            }
         }
     }
 
-    fun approveIncome(income: Income) {
-        viewModelScope.launch { repository.approveIncome(income.id, currentUser.value?.id ?: 1L) }
+    fun logAudit(action: String, details: String?, tableName: String = "", recordId: Long = 0L) {
+        viewModelScope.launch {
+            repository.insertAuditLog(
+                AuditLog(
+                    userId = currentUser.value?.id ?: 1L,
+                    action = action,
+                    details = details,
+                    tableName = tableName,
+                    recordId = recordId,
+                    timestamp = System.currentTimeMillis()
+                )
+            )
+        }
     }
 
-    fun rejectIncome(id: Long) {
-        viewModelScope.launch { repository.rejectIncome(id, currentUser.value?.id ?: 1L) }
-    }
+    fun approveIncome(income: Income) = approveIncome(income.id)
 
     fun approveExpense(expense: Expense) {
-        viewModelScope.launch { repository.approveExpense(expense.id, currentUser.value?.id ?: 1L) }
+        viewModelScope.launch { 
+            repository.approveExpense(expense.id, currentUser.value?.id ?: 1L)
+            logAudit("APPROVE_EXPENSE", "Expense ID: ${expense.id} Approved", "expenses", expense.id)
+        }
+    }
+
+    fun approveExpense(expenseId: Long) {
+        viewModelScope.launch { 
+            repository.approveExpense(expenseId, currentUser.value?.id ?: 1L)
+            logAudit("APPROVE_EXPENSE", "Expense ID: $expenseId Approved", "expenses", expenseId)
+        }
     }
 
     fun rejectExpense(id: Long) {
-        viewModelScope.launch { repository.rejectExpense(id, currentUser.value?.id ?: 1L) }
+        viewModelScope.launch { 
+            repository.rejectExpense(id, currentUser.value?.id ?: 1L)
+            logAudit("REJECT_EXPENSE", "Expense ID: $id Rejected", "expenses", id)
+        }
     }
 
     fun approveChurch(id: Long) {
@@ -702,27 +969,26 @@ class FinancialViewModel(private val repository: FinanceRepository) : ViewModel(
         viewModelScope.launch { repository.rejectChurch(id, currentUser.value?.id ?: 1L) }
     }
 
-    private fun getRoleFromId(id: Long): UserRole = when (id) {
-        1L -> UserRole.SYNOD_ADMIN
-        2L -> UserRole.DIOCESE_ADMIN
-        3L -> UserRole.CHURCH_ADMIN
-        else -> UserRole.MEMBER
-    }
+    private fun getRoleFromId(id: Long): UserRole = SecurityManager.getRoleFromId(id) ?: UserRole.MEMBER
 
     fun addChurchAdmin(churchId: Long, name: String, email: String) {
         viewModelScope.launch {
+            _actionState.value = ActionState.Loading
             try {
-                val actualName = if (name.isBlank()) "Church Admin" else name
-                val passwordHash = PasswordHasher.hashPassword("church123")
-                repository.registerUser(User(
-                    name = actualName,
-                    email = email.trim().lowercase(),
-                    passwordHash = passwordHash,
-                    churchId = churchId,
-                    role = "CHURCH_ADMIN",
-                    roleId = 3L
-                ))
-                _actionState.value = ActionState.Success
+                val actualName = if (name.isBlank()) "Church Admin" else name.trim()
+                val created = repository.createManagedAccount(
+                    com.example.orthodoxapp.data.network.CreateAccountRequest(
+                        name = actualName,
+                        email = email.trim().lowercase(),
+                        roleId = com.example.orthodoxapp.utils.Constants.ROLE_CHURCH_ADMIN,
+                        churchId = churchId
+                    )
+                )
+                if (created.isSuccess) {
+                    _actionState.value = ActionState.Success
+                } else {
+                    _actionState.value = ActionState.Error(created.exceptionOrNull()?.message ?: "Failed to assign admin")
+                }
             } catch (e: Exception) {
                 _actionState.value = ActionState.Error("Failed to assign admin: ${e.message}")
             }

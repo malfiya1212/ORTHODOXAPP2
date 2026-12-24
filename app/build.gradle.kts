@@ -1,8 +1,15 @@
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
+}
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 android {
@@ -17,23 +24,57 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        val localProps = Properties().apply {
+            val f = rootProject.file("local.properties")
+            if (f.exists()) f.inputStream().use { load(it) }
+        }
+        val mapsApiKey = System.getenv("MAPS_API_KEY")
+            ?: localProps.getProperty("MAPS_API_KEY")
+            ?: ""
+        manifestPlaceholders["MAPS_API_KEY"] = mapsApiKey
+
+        buildConfigField("String", "DEBUG_PHYSICAL_API_URL", "\"\"")
+        buildConfigField("String", "DEBUG_USB_API_URL", "\"\"")
     }
 
     signingConfigs {
-        create("release") {
-            // Use debug keystore for development releases
-            // Replace with production keystore for Play Store distribution
-            storeFile = file(System.getProperty("user.home") + "/.android/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        val keystorePropsFile = rootProject.file("keystore.properties")
+        if (keystorePropsFile.exists()) {
+            val props = Properties().apply {
+                keystorePropsFile.inputStream().use { load(it) }
+            }
+            create("release") {
+                storeFile = file(props.getProperty("storeFile"))
+                storePassword = props.getProperty("storePassword")
+                keyAlias = props.getProperty("keyAlias")
+                keyPassword = props.getProperty("keyPassword")
+            }
         }
     }
 
     buildTypes {
+        debug {
+            val localProps = Properties().apply {
+                val f = rootProject.file("local.properties")
+                if (f.exists()) f.inputStream().use { load(it) }
+            }
+            val lanHost = System.getenv("DEBUG_LAN_HOST")
+                ?: localProps.getProperty("DEBUG_LAN_HOST")
+                ?: detectLanIpv4()
+                ?: "127.0.0.1"
+            buildConfigField("String", "API_BASE_URL", "\"http://10.0.2.2:5000/api/\"")
+            buildConfigField("String", "DEBUG_PHYSICAL_API_URL", "\"http://$lanHost:5000/api/\"")
+            buildConfigField("String", "DEBUG_USB_API_URL", "\"http://127.0.0.1:5000/api/\"")
+        }
         release {
-            isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            val releaseApiUrl = System.getenv("RELEASE_API_BASE_URL")
+                ?: project.findProperty("RELEASE_API_BASE_URL")?.toString()
+                ?: "https://api.tewahedo-finance.org/api/"
+            buildConfigField("String", "API_BASE_URL", "\"$releaseApiUrl\"")
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -46,6 +87,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     kotlinOptions {
@@ -59,8 +101,12 @@ android {
     }
 
     lint {
-        abortOnError = false
-        checkReleaseBuilds = false
+        abortOnError = true
+        checkReleaseBuilds = true
+    }
+
+    sourceSets {
+        getByName("androidTest").assets.srcDirs("$projectDir/schemas")
     }
 }
 
@@ -75,9 +121,11 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation("com.google.android.material:material:1.12.0")
 
-    // Room
+    // Room & SQLCipher encryption
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
+    implementation("net.zetetic:sqlcipher-android:4.6.1@aar")
+    implementation("androidx.sqlite:sqlite-ktx:2.4.0")
     ksp(libs.androidx.room.compiler)
 
     // Navigation
@@ -106,15 +154,35 @@ dependencies {
     // implementation(platform("com.google.firebase:firebase-bom:33.1.0"))
     // implementation("com.google.firebase:firebase-messaging-ktx")
 
-    // Email Support
-    implementation("com.sun.mail:android-mail:1.6.7")
-    implementation("com.sun.mail:android-activation:1.6.7")
+    // Security & WorkManager
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 
     testImplementation(libs.junit)
+    testImplementation("androidx.work:work-testing:2.9.1")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
     androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation("androidx.room:room-testing:2.6.1")
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
+}
+
+fun detectLanIpv4(): String? {
+    return try {
+        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .filter { it.isUp && !it.isLoopback && !it.isVirtual }
+            .flatMap { it.inetAddresses.toList() }
+            .filterIsInstance<Inet4Address>()
+            .mapNotNull { it.hostAddress }
+            .firstOrNull { address ->
+                address.startsWith("192.168.") ||
+                    address.startsWith("10.") ||
+                    address.startsWith("172.")
+            }
+    } catch (_: Exception) {
+        null
+    }
 }

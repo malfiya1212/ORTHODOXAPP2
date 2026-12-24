@@ -49,7 +49,7 @@ fun AdminDashboardScreen(
     val formatCurrency = { amount: Double -> "ETB ${String.format(java.util.Locale.getDefault(), "%,.2f", amount)}" }
 
     val users by viewModel.users.collectAsState(initial = emptyList())
-    val membersCount = users.filter { it.roleId == 6L }.size
+    val membersCount = users.filter { it.roleId == com.example.orthodoxapp.utils.Constants.ROLE_MEMBER }.size
     val pendingRecords = incomes.filter { it.status == "PENDING" }
 
     Scaffold(
@@ -153,17 +153,17 @@ fun AdminDashboardScreen(
                                 Text("National Church Treasury", color = PureLinen.copy(alpha = 0.7f), fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             }
                             Spacer(Modifier.height(24.dp))
-                            Text(formatCurrency(netBalance), color = PureLinen, fontSize = 36.sp, fontWeight = FontWeight.Black)
+                            Text(formatCurrency(netBalance.toDouble()), color = PureLinen, fontSize = 36.sp, fontWeight = FontWeight.Black)
                             
                             Spacer(Modifier.height(24.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("National Income", color = PureLinen.copy(alpha = 0.5f), fontSize = 11.sp)
-                                    Text(formatCurrency(totalIncome), color = SuccessGreen, fontSize = 16.sp, fontWeight = FontWeight.Black)
+                                    Text(formatCurrency(totalIncome.toDouble()), color = SuccessGreen, fontSize = 16.sp, fontWeight = FontWeight.Black)
                                 }
                                 Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
                                     Text("National Expense", color = PureLinen.copy(alpha = 0.5f), fontSize = 11.sp)
-                                    Text(formatCurrency(totalExpense), color = ErrorRed, fontSize = 16.sp, fontWeight = FontWeight.Black)
+                                    Text(formatCurrency(totalExpense.toDouble()), color = ErrorRed, fontSize = 16.sp, fontWeight = FontWeight.Black)
                                 }
                             }
                         }
@@ -220,16 +220,24 @@ fun AdminDashboardScreen(
                             TextButton(onClick = { onNavigate("national_map") }) { Text("Explore Map") }
                         }
                         Spacer(Modifier.height(16.dp))
-                        // Schematic Map Placeholder
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(160.dp)
-                                .background(Color.White, RoundedCornerShape(16.dp)),
-                            contentAlignment = Alignment.Center
+                        val geoVerifiedCount = churches.count { it.latitude != null && it.longitude != null }
+                        Surface(
+                            onClick = { onNavigate("national_map") },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color.White
                         ) {
-                            Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(80.dp), tint = OrthodoxBlue.copy(alpha = 0.1f))
-                            Text("Interactive Map of 12 Dioceses", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Row(
+                                modifier = Modifier.padding(16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp)
+                            ) {
+                                Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(40.dp), tint = OrthodoxBlue)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("$geoVerifiedCount of ${churches.size} Churches Geo-Verified", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                                    Text("Across ${dioceses.size} dioceses • Tap to open live map", color = TextSecondary, fontSize = 12.sp)
+                                }
+                            }
                         }
                     }
                 }
@@ -255,7 +263,7 @@ fun AdminDashboardScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         ActivityItem("New Church Added", "St. Mary, Gondar Diocese", Icons.Default.AccountBalance, InfoBlue)
                         if (pendingRecords.isNotEmpty()) {
-                            ActivityItem("${pendingRecords.size} Pending Approvals", "Total: ${formatCurrency(pendingRecords.sumOf { it.amount })}", Icons.Default.Warning, WarningOrange)
+                            ActivityItem("${pendingRecords.size} Pending Approvals", "Total: ${formatCurrency(pendingRecords.sumOf { it.amount.toDouble() })}", Icons.Default.Warning, WarningOrange)
                         }
                     }
                 }
@@ -446,8 +454,8 @@ private fun DioceseListItem(
                     Spacer(Modifier.height(16.dp))
                     
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        DioceseMiniStat("Aggregate Income", totalIncome, SuccessGreen, Modifier.weight(1f))
-                        DioceseMiniStat("Aggregate Expense", totalExpense, ErrorRed, Modifier.weight(1f))
+                        DioceseMiniStat("Aggregate Income", totalIncome.toDouble(), SuccessGreen, Modifier.weight(1f))
+                        DioceseMiniStat("Aggregate Expense", totalExpense.toDouble(), ErrorRed, Modifier.weight(1f))
                     }
                     
                     Spacer(Modifier.height(24.dp))

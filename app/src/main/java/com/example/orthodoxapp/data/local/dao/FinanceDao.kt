@@ -55,7 +55,7 @@ interface FinanceDao {
     @Query("""
         UPDATE users 
         SET status = 'INACTIVE' 
-        WHERE roleId = 6 
+        WHERE roleId = 7 
         AND status = 'ACTIVE' 
         AND id NOT IN (
             SELECT createdBy FROM income WHERE date > :sixMonthsAgo
@@ -133,6 +133,19 @@ interface FinanceDao {
 
     @Query("SELECT * FROM expenses WHERE id = :id")
     suspend fun getExpenseById(id: Long): Expense?
+
+    // --- PAYMENTS ---
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPayment(payment: Payment): Long
+
+    @Query("SELECT * FROM payments WHERE id = :id LIMIT 1")
+    suspend fun getPaymentById(id: Long): Payment?
+
+    @Query("UPDATE payments SET status = :status, receiptNumber = :receiptNumber, isSynced = :isSynced WHERE id = :id")
+    suspend fun updatePaymentSyncState(id: Long, status: String, receiptNumber: String, isSynced: Boolean = true)
+
+    @Query("SELECT * FROM payments WHERE isSynced = 0 ORDER BY paymentDate DESC")
+    fun getPendingPayments(): Flow<List<Payment>>
 
     // --- SALARIES & EMPLOYEES ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)

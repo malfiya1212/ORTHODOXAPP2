@@ -2,7 +2,13 @@ package com.example.orthodoxapp.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.platform.LocalContext
+import com.example.orthodoxapp.data.network.NetworkClient
+import com.example.orthodoxapp.security.SecurityManager
+import com.example.orthodoxapp.sync.SyncWorker
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Lock
@@ -25,10 +31,10 @@ import com.example.orthodoxapp.ui.theme.*
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(viewModel: FinancialViewModel, onBack: () -> Unit, onNavigate: (String) -> Unit) {
-    var notificationsEnabled by remember { mutableStateOf(true) }
-    val darkModeEnabled by viewModel.isDarkMode.collectAsState()
-    var biometricEnabled by remember { mutableStateOf(false) }
-    val currentRole by viewModel.currentRole.collectAsState()
+    val context = LocalContext.current
+    var useLocalServer by remember { mutableStateOf(SecurityManager.isUseLocalServer()) }
+    var localServerUrl by remember { mutableStateOf(SecurityManager.getLocalServerUrl()) }
+    var localSyncStatus by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
@@ -47,36 +53,21 @@ fun SettingsScreen(viewModel: FinancialViewModel, onBack: () -> Unit, onNavigate
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .verticalScroll(rememberScrollState())
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            SettingsSectionHeader("Account & Profile")
-            
-            ListItem(
-                headlineContent = { Text("Church Profile") },
-                supportingContent = { Text("Manage parish identity & details") },
-                leadingContent = { Icon(Icons.Default.Church, contentDescription = null, tint = OrthodoxBlue) },
-                modifier = Modifier.clickable { /* Profile */ }
-            )
-            HorizontalDivider()
+            SettingsSectionHeader("Account & Security")
 
             ListItem(
-                headlineContent = { Text("Personal Profile") },
-                supportingContent = { Text("Manage your personal information") },
-                leadingContent = { Icon(Icons.Default.Person, contentDescription = null, tint = OrthodoxBlue) },
-                modifier = Modifier.clickable { /* Personal Profile */ }
-            )
-            HorizontalDivider()
-            
-            ListItem(
-                headlineContent = { Text("Change Password") },
-                supportingContent = { Text("Update your security credentials") },
+                headlineContent = { Text("Change / Reset Password") },
+                supportingContent = { Text("Reset your password via server-verified OTP") },
                 leadingContent = { Icon(Icons.Default.Lock, contentDescription = null, tint = OrthodoxBlue) },
-                modifier = Modifier.clickable { /* Change Password */ }
+                modifier = Modifier.clickable { onNavigate("forgot_password") }
             )
             HorizontalDivider()
 
-            SettingsSectionHeader("Appearance & Preferences")
-            
+            SettingsSectionHeader("Preferences")
+
             ListItem(
                 headlineContent = { Text("App Language") },
                 supportingContent = { Text("Current: English (አማርኛ available)") },
@@ -87,10 +78,52 @@ fun SettingsScreen(viewModel: FinancialViewModel, onBack: () -> Unit, onNavigate
 
             ListItem(
                 headlineContent = { Text("Push Notifications") },
-                supportingContent = { Text("Receive alerts for financial updates") },
-                trailingContent = { Switch(checked = notificationsEnabled, onCheckedChange = { notificationsEnabled = it }) },
-                leadingContent = { Icon(Icons.Default.Notifications, contentDescription = null, tint = OrthodoxBlue) }
+                supportingContent = { Text("Remote push notifications are disabled in this MVP build") },
+                leadingContent = { Icon(Icons.Default.Notifications, contentDescription = null, tint = Color.Gray) }
             )
+            HorizontalDivider()
+
+            SettingsSectionHeader("Local Network Sync (Wi-Fi / LAN)")
+
+            ListItem(
+                headlineContent = { Text("Use Local Parish Server") },
+                supportingContent = { Text("Sync offline records over church Wi-Fi/LAN without internet") },
+                trailingContent = {
+                    Switch(
+                        checked = useLocalServer,
+                        onCheckedChange = { checked ->
+                            useLocalServer = checked
+                            SecurityManager.setLocalServerConfig(checked, localServerUrl)
+                        }
+                    )
+                }
+            )
+
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                OutlinedTextField(
+                    value = localServerUrl,
+                    onValueChange = { localServerUrl = it },
+                    label = { Text("Local Server URL (e.g. http://192.168.1.50:5000/api/)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            SecurityManager.setLocalServerConfig(useLocalServer, localServerUrl)
+                            SyncWorker.enqueueLocalSync(context)
+                            localSyncStatus = "Active API: ${NetworkClient.getActiveBaseUrl()} (sync queued)"
+                        }
+                    ) {
+                        Text("Save & Sync Now")
+                    }
+                }
+                localSyncStatus?.let { msg ->
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(msg, fontSize = 12.sp, color = OrthodoxBlue)
+                }
+            }
             HorizontalDivider()
 
             SettingsSectionHeader("System")

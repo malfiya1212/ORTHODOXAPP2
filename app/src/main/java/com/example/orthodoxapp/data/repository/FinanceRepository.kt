@@ -7,7 +7,6 @@ import com.example.orthodoxapp.data.model.*
 import com.example.orthodoxapp.data.network.ApiService
 import com.example.orthodoxapp.data.network.AuthResponse
 import com.example.orthodoxapp.data.network.LoginRequest
-import com.example.orthodoxapp.util.EmailUtility
 import com.example.orthodoxapp.security.SecurityManager
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -25,19 +24,176 @@ class FinanceRepository(
     // Auth Methods
     suspend fun login(email: String, passwordRaw: String): Result<AuthResponse> {
         return try {
-            val passwordHash = com.example.orthodoxapp.security.PasswordHasher.hashPassword(passwordRaw)
-            val response = api.login(LoginRequest(email, passwordHash))
+            val response = api.login(LoginRequest(email.trim().lowercase(), passwordRaw))
             if (response.isSuccessful) {
-                response.body()?.let { 
-                    SecurityManager.authenticate(it.user, it.token)
-                    Result.success(it) 
-                } ?: Result.failure(Exception("Empty response body"))
+                val body = response.body()
+                if (body == null || body.token.isBlank()) {
+                    Result.failure(Exception("Authentication response was missing a valid token."))
+                } else {
+                    val userEntity = body.user.toUserEntity()
+                    SecurityManager.authenticate(userEntity, body.token)
+                    runCatching { dao.insertUser(userEntity) }
+                    Result.success(body)
+                }
             } else {
-                Result.failure(Exception("Login failed: ${response.code()}"))
+                val message = com.example.orthodoxapp.util.ErrorHandler.toUserMessage(response.code())
+                Result.failure(Exception(message))
             }
         } catch (e: Exception) {
-            com.example.orthodoxapp.util.ErrorHandler.logError(null, "LOGIN_ATTEMPT", e, email)
-            Result.failure(e)
+            runCatching { com.example.orthodoxapp.util.ErrorHandler.logError(null, "LOGIN_ATTEMPT", e, email) }
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
+    }
+
+    suspend fun createManagedAccount(request: com.example.orthodoxapp.data.network.CreateAccountRequest): Result<com.example.orthodoxapp.data.network.CreateAccountResponse> {
+        return try {
+            val response = api.createAccount(request)
+            if (response.isSuccessful) {
+                val body = response.body()
+                if (body != null) {
+                    runCatching { dao.insertUser(body.user.toUserEntity()) }
+                    Result.success(body)
+                } else {
+                    Result.failure(Exception("Empty server response."))
+                }
+            } else {
+                Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(response.code())))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
+    }
+
+    suspend fun requestPasswordReset(email: String): Result<Unit> {
+        return try {
+            val response = api.requestPasswordReset(
+                com.example.orthodoxapp.data.network.PasswordResetRequestDto(email.trim().lowercase())
+            )
+            if (response.isSuccessful) Result.success(Unit)
+            else Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(response.code())))
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
+    }
+
+    suspend fun verifyPasswordResetOtp(email: String, otp: String): Result<String> {
+        return try {
+            val response = api.verifyPasswordResetOtp(
+                com.example.orthodoxapp.data.network.VerifyPasswordResetOtpDto(
+                    email = email.trim().lowercase(),
+                    otp = otp.trim()
+                )
+            )
+            val body = response.body()
+            if (response.isSuccessful && body != null && body.resetToken.isNotBlank()) {
+                Result.success(body.resetToken)
+            } else {
+                Result.failure(Exception("Invalid or expired verification code."))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
+    }
+
+    suspend fun initiateGatewayPayment(
+        request: com.example.orthodoxapp.data.network.GatewayPaymentInitiateRequest
+    ): Result<com.example.orthodoxapp.data.network.GatewayPaymentInitiateResponse> =
+        initiateGatewayPaymentWithRunner(request) { block -> db.withTransaction { block() } }
+
+    internal suspend fun initiateGatewayPaymentWithRunner(
+        request: com.example.orthodoxapp.data.network.GatewayPaymentInitiateRequest,
+        runInTx: suspend (suspend () -> Unit) -> Unit
+    ): Result<com.example.orthodoxapp.data.network.GatewayPaymentInitiateResponse> {
+        val persistedClientTxId = request.clientTransactionId?.takeIf { it.isNotBlank() }
+            ?: java.util.UUID.randomUUID().toString()
+        val requestWithId = request.copy(clientTransactionId = persistedClientTxId)
+
+        var localPaymentId = 0L
+        runInTx {
+            localPaymentId = dao.insertPayment(
+                Payment(
+                    paymentType = requestWithId.paymentType,
+                    amount = requestWithId.originalAmount,
+                    originalAmount = requestWithId.originalAmount,
+                    currencyCode = requestWithId.currencyCode,
+                    churchId = requestWithId.churchId,
+                    memberId = requestWithId.memberId,
+                    paymentMethod = requestWithId.paymentMethod,
+                    referenceNumber = requestWithId.referenceNumber,
+                    status = "PENDING_SYNC",
+                    receiptNumber = "",
+                    clientTransactionId = persistedClientTxId,
+                    isSynced = false
+                )
+            )
+            syncDao.addToQueue(SyncQueue(entityType = "PAYMENT", entityId = localPaymentId, action = "INSERT"))
+        }
+
+        return try {
+            val response = api.initiateGatewayPayment(requestWithId)
+            val body = response.body()
+            if (response.isSuccessful && body != null) {
+                dao.updatePaymentSyncState(localPaymentId, body.status, body.receiptNumber, isSynced = true)
+                syncDao.removeByEntity("PAYMENT", localPaymentId)
+                Result.success(body)
+            } else {
+                if (response.code() in 400..499 && response.code() != 408 && response.code() != 429) {
+                    dao.updatePaymentSyncState(localPaymentId, "FAILED", "", isSynced = false)
+                }
+                Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(response.code())))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
+    }
+
+    suspend fun getGatewayPaymentStatus(
+        receiptNumber: String
+    ): Result<com.example.orthodoxapp.data.network.GatewayPaymentStatusResponse> {
+        return try {
+            val response = api.getGatewayPaymentStatus(receiptNumber)
+            val body = response.body()
+            if (response.isSuccessful && body != null) {
+                Result.success(body)
+            } else {
+                Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(response.code())))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
+    }
+
+    suspend fun getAuthorizedExchangeRates(): Result<List<com.example.orthodoxapp.data.network.ServerExchangeRateDto>> {
+        return try {
+            val response = api.getAuthorizedExchangeRates()
+            val body = response.body()
+            if (response.isSuccessful && body != null) {
+                Result.success(body)
+            } else {
+                Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(response.code())))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
+    }
+
+    suspend fun syncPendingQueue(): SyncBatchResult {
+        return SyncManager(syncDao, dao, api).syncPendingQueue()
+    }
+
+    suspend fun confirmPasswordReset(email: String, resetToken: String, newPassword: String): Result<Unit> {
+        return try {
+            val response = api.confirmPasswordReset(
+                com.example.orthodoxapp.data.network.ConfirmPasswordResetDto(
+                    email = email.trim().lowercase(),
+                    resetToken = resetToken.trim(),
+                    newPassword = newPassword
+                )
+            )
+            if (response.isSuccessful) Result.success(Unit)
+            else Result.failure(Exception("Unable to reset password. Request a new code and try again."))
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
         }
     }
 
@@ -67,6 +223,12 @@ class FinanceRepository(
     fun getSalariesByChurch(churchId: Long) = dao.getSalariesByChurch(churchId)
     fun getUsersByChurch(churchId: Long) = dao.getUsersByChurch(churchId)
     fun getUsersByDiocese(dioceseId: Long) = dao.getUsersByDiocese(dioceseId)
+    fun getRemindersByUser(userId: Long) = dao.getRemindersByUser(userId)
+    fun getRemindersByChurch(churchId: Long) = dao.getRemindersByChurch(churchId)
+
+    suspend fun insertReminder(reminder: Reminder) = dao.insertReminder(reminder)
+    suspend fun updateReminder(reminder: Reminder) = dao.updateReminder(reminder)
+    suspend fun deleteReminder(reminder: Reminder) = dao.deleteReminder(reminder)
 
     suspend fun insertAuditLog(log: AuditLog) {
         dao.insertAuditLog(log)
@@ -164,6 +326,41 @@ class FinanceRepository(
         dao.updateUser(user)
     }
 
+    suspend fun updateProfileOnServer(name: String, phone: String?): Result<User> {
+        return try {
+            val response = api.updateProfile(
+                com.example.orthodoxapp.data.network.UpdateProfileRequestDto(
+                    name = name.trim(),
+                    phone = phone?.trim()
+                )
+            )
+            val body = response.body()
+            if (response.isSuccessful && body != null) {
+                val updatedEntity = body.toUserEntity()
+                runCatching { dao.insertUser(updatedEntity) }
+                Result.success(updatedEntity)
+            } else {
+                Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(response.code())))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
+    }
+
+    suspend fun getServerApprovedTotals(currency: String = "ETB"): Result<com.example.orthodoxapp.data.network.ApprovedTotalsResponseDto> {
+        return try {
+            val response = api.getApprovedTotals(currency)
+            val body = response.body()
+            if (response.isSuccessful && body != null) {
+                Result.success(body)
+            } else {
+                Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(response.code())))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
+    }
+
     suspend fun getUserByEmail(email: String): User? {
         return dao.getUserByEmail(email)
     }
@@ -175,40 +372,51 @@ class FinanceRepository(
     }
 
     suspend fun addIncome(
-        amount: Double,
+        amount: java.math.BigDecimal,
         source: String,
         accountId: Long,
         churchId: Long,
         category: String? = "Other",
-        status: String = "PENDING",
+        @Suppress("UNUSED_PARAMETER") status: String = "LOCAL_DRAFT",
         userId: Long = 1L,
         description: String? = null,
         paymentMethod: String? = "Cash",
         referenceNumber: String? = null,
-        originalAmount: Double? = null,
-        originalCurrency: String? = "ETB"
+        originalAmount: java.math.BigDecimal? = null,
+        originalCurrency: String? = "ETB",
+        departmentId: Long? = null
     ) {
-        val id = dao.insertIncome(
-            Income(
-                amount = amount,
-                date = System.currentTimeMillis(),
-                source = source,
-                accountId = accountId,
-                churchId = churchId,
-                category = category ?: "Other",
-                status = status,
-                createdBy = userId,
-                description = description,
-                paymentMethod = paymentMethod,
-                referenceNumber = referenceNumber,
-                originalAmount = originalAmount,
-                originalCurrency = originalCurrency
+        // 1. Atomic local insert + durable sync queue entry (never marked APPROVED locally)
+        var insertedId = 0L
+        db.withTransaction {
+            val id = dao.insertIncome(
+                Income(
+                    amount = amount,
+                    date = System.currentTimeMillis(),
+                    source = source,
+                    accountId = accountId,
+                    churchId = churchId,
+                    departmentId = departmentId,
+                    category = category ?: "Other",
+                    status = "LOCAL_DRAFT",
+                    createdBy = userId,
+                    description = description,
+                    paymentMethod = paymentMethod,
+                    referenceNumber = referenceNumber,
+                    originalAmount = originalAmount,
+                    originalCurrency = originalCurrency
+                )
             )
-        )
-        syncDao.addToQueue(SyncQueue(entityType = "INCOME", entityId = id, action = "INSERT"))
-        repositoryLogAction(userId, "RECORD_INCOME", "Income of $amount ETB recorded: ${description ?: source}", "income", id)
+            insertedId = id
+            syncDao.addToQueue(SyncQueue(entityType = "INCOME", entityId = id, action = "INSERT"))
+            repositoryLogAction(userId, "RECORD_INCOME_DRAFT", "Local income draft of $amount ETB queued: ${description ?: source}", "income", id)
+        }
 
-        
+        // 2. Attempt immediate server submission & reconciliation; if offline, durable queue remains for SyncWorker
+        runCatching {
+            SyncManager(syncDao, dao, api).syncPendingQueue()
+        }
+
         // Notification to Church Admin
         val admin = dao.getChurchAdminSync(churchId)
         if (admin != null && admin.id != userId) {
@@ -217,39 +425,83 @@ class FinanceRepository(
             val contributorName = contributor?.name ?: "Unknown Member"
             val churchName = church?.name ?: "Church"
 
-            // Insert admin notification
             dao.insertNotification(
                 Notification(
                     userId = admin.id,
-                    title = "New Contribution Approval",
-                    message = "Ref: ${referenceNumber ?: "N/A"} - $contributorName ($churchName) contributed $amount ETB. Awaiting your approval.",
+                    title = "New Contribution Submitted",
+                    message = "Ref: ${referenceNumber ?: "N/A"} - $contributorName ($churchName) contributed $amount ETB.",
                     type = "Approval",
-                    entityId = id
+                    entityId = insertedId
                 )
             )
-
-            // Send reference email to admin
-            EmailUtility.sendReferenceEmail(
-                recipientEmail = admin.email,
-                referenceNumber = referenceNumber ?: "N/A",
-                memberName = contributorName,
-                amount = amount,
-                paymentMethod = paymentMethod ?: "Cash"
-            )
-        }
-
-        // Auto-activate member if inactive
-        val user = dao.getUserByIdSync(userId)
-        if (user != null && user.status == "INACTIVE") {
-            dao.updateUser(user.copy(status = "ACTIVE"))
-            repositoryLogAction(1L, "ACTIVATE_MEMBER", "User ${user.name} was auto-activated due to new contribution.")
         }
     }
 
-    suspend fun addExpense(amount: Double, recipient: String, accountId: Long, churchId: Long, category: String, status: String = "PENDING", userId: Long = 1L, description: String? = null, paymentMethod: String? = "Cash", referenceNumber: String? = null) {
-        val id = dao.insertExpense(Expense(amount = amount, date = System.currentTimeMillis(), recipient = recipient, accountId = accountId, churchId = churchId, category = category, status = status, requestedBy = userId, description = description, paymentMethod = paymentMethod, referenceNumber = referenceNumber))
-        syncDao.addToQueue(SyncQueue(entityType = "EXPENSE", entityId = id, action = "INSERT"))
-        repositoryLogAction(userId, "RECORD_EXPENSE", "Expense of $amount ETB recorded: ${description ?: recipient}", "expenses", id)
+    suspend fun addExpense(
+        amount: java.math.BigDecimal,
+        recipient: String,
+        accountId: Long,
+        churchId: Long,
+        category: String,
+        @Suppress("UNUSED_PARAMETER") status: String = "LOCAL_DRAFT",
+        userId: Long = 1L,
+        description: String? = null,
+        paymentMethod: String? = "Cash",
+        referenceNumber: String? = null,
+        departmentId: Long? = null
+    ) {
+        // 1. Atomic local insert + durable sync queue entry (never marked APPROVED locally)
+        db.withTransaction {
+            val id = dao.insertExpense(
+                Expense(
+                    amount = amount,
+                    date = System.currentTimeMillis(),
+                    recipient = recipient,
+                    accountId = accountId,
+                    churchId = churchId,
+                    departmentId = departmentId,
+                    category = category,
+                    status = "LOCAL_DRAFT",
+                    requestedBy = userId,
+                    description = description,
+                    paymentMethod = paymentMethod,
+                    referenceNumber = referenceNumber
+                )
+            )
+            syncDao.addToQueue(SyncQueue(entityType = "EXPENSE", entityId = id, action = "INSERT"))
+            repositoryLogAction(userId, "RECORD_EXPENSE_DRAFT", "Local expense draft of $amount ETB queued: ${description ?: recipient}", "expenses", id)
+        }
+
+        // 2. Attempt immediate server submission & reconciliation; if offline, durable queue remains for SyncWorker
+        runCatching {
+            SyncManager(syncDao, dao, api).syncPendingQueue()
+        }
+    }
+
+    /**
+     * Reconciles local Room cache with server-authoritative income and expense records.
+     */
+    suspend fun reconcileFromServer(): Result<Unit> {
+        return try {
+            val incomeResp = api.getIncome()
+            val expenseResp = api.getExpenses()
+            if (incomeResp.isSuccessful && expenseResp.isSuccessful) {
+                db.withTransaction {
+                    incomeResp.body()?.forEach { serverIncome ->
+                        dao.insertIncome(serverIncome)
+                    }
+                    expenseResp.body()?.forEach { serverExpense ->
+                        dao.insertExpense(serverExpense)
+                    }
+                }
+                Result.success(Unit)
+            } else {
+                val code = if (!incomeResp.isSuccessful) incomeResp.code() else expenseResp.code()
+                Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(code)))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
     }
 
     suspend fun addChureGroup(name: String, contributionAmount: Double, frequency: String, churchId: Long) {
@@ -261,14 +513,37 @@ class FinanceRepository(
         ))
     }
 
-    suspend fun approveIncome(id: Long, userId: Long) {
-        dao.updateIncomeStatus(id, "APPROVED")
-        repositoryLogAction(userId, "APPROVE_INCOME", "Income record $id approved")
+    suspend fun approveIncome(id: Long, userId: Long): Result<Unit> {
+        return try {
+            val response = api.approveIncome(id)
+            if (response.isSuccessful) {
+                dao.updateIncomeStatus(id, "APPROVED")
+                repositoryLogAction(userId, "APPROVE_INCOME", "Income record $id approved via server")
+                Result.success(Unit)
+            } else {
+                Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(response.code())))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
     }
 
-    suspend fun rejectIncome(id: Long, userId: Long) {
-        dao.updateIncomeStatus(id, "REJECTED")
-        repositoryLogAction(userId, "REJECT_INCOME", "Income record $id rejected")
+    suspend fun rejectIncome(id: Long, userId: Long, reason: String = "Rejected by reviewer"): Result<Unit> {
+        return try {
+            val response = api.rejectIncome(
+                id,
+                com.example.orthodoxapp.data.network.RejectTransactionRequestDto(reason.ifBlank { "Rejected by reviewer" })
+            )
+            if (response.isSuccessful) {
+                dao.updateIncomeStatus(id, "REJECTED")
+                repositoryLogAction(userId, "REJECT_INCOME", "Income record $id rejected via server: $reason")
+                Result.success(Unit)
+            } else {
+                Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(response.code())))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(com.example.orthodoxapp.util.ErrorHandler.toUserMessage(e)))
+        }
     }
 
     suspend fun pushNotificationToChurch(churchId: Long, title: String, message: String, type: String) {
@@ -364,38 +639,7 @@ class FinanceRepository(
         val dioceses = listOf("Addis Ababa", "Amhara", "Oromia", "Tigray", "Somali", "Afar", "Sidama", "Harar")
         dioceses.forEach { name -> dao.insertDiocese(Diocese(name = name)) }
         dao.insertChurch(Church(name = "St. George Cathedral", location = "Addis Ababa", dioceseId = 1L))
-        dao.insertUser(User(id = 1, name = "Synod Admin", email = "superadmin@church.com", roleId = 1L, passwordHash = com.example.orthodoxapp.security.PasswordHasher.hashPassword("Super@123")))
-        
-        // Seed default member and contributions for testing Contribution Certificates
-        dao.insertUser(User(id = 5, name = "Tewodros Kassahun", email = "member@church.com", roleId = 6L, churchId = 1L, role = "MEMBER", passwordHash = com.example.orthodoxapp.security.PasswordHasher.hashPassword("Member@123")))
-        
-        dao.insertIncome(Income(
-            churchId = 1L,
-            accountId = 1L,
-            amount = 5000.0,
-            source = "Parish Tithe",
-            status = "APPROVED",
-            createdBy = 5L,
-            approvedBy = 1L,
-            category = "Tithe",
-            description = "Annual tithe contribution for St. George Parish Development",
-            paymentMethod = "Bank Transfer",
-            referenceNumber = "TXN987654"
-        ))
-        dao.insertIncome(Income(
-            churchId = 1L,
-            accountId = 1L,
-            amount = 2500.0,
-            source = "Monthly Pledge",
-            status = "APPROVED",
-            createdBy = 5L,
-            approvedBy = 1L,
-            category = "Donation",
-            description = "Monthly building fund contribution",
-            paymentMethod = "Cash",
-            referenceNumber = "TXN987655"
-        ))
-
+        // Do not seed hardcoded user credentials or mock passwords into the client APK.
         dao.insertAccount(Account(name = "Main Fund", churchId = 1L, balance = 100000.0))
         
         // Seed some initial clergy

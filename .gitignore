@@ -1,5 +1,7 @@
 *.iml
 .gradle
+.kotlin/
+.vscode/
 /local.properties
 /.idea/caches
 /.idea/libraries
@@ -13,3 +15,30 @@
 .externalNativeBuild
 .cxx
 local.properties
+# .NET build output
+**/bin/
+**/obj/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+# Local Android Studio settings
+/.idea/deploymentTargetSelector.xml
+/.idea/markdown.xml
+PRESENTATION_DEFENSE_GUIDE.md 
+*DEFENSE* 
+*PRESENTATION* 
+
+# Signing & Secrets
+*.keystore
+*.jks
+keystore.properties
+appsettings.Development.json
+
+# Build / Release / Archive Artifacts
+*.apk
+*.aab
+*.zip
+gradle_error.txt
+PROJECT_STRUCTURE.txt

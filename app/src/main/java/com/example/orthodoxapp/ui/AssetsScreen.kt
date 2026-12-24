@@ -22,7 +22,7 @@ import com.example.orthodoxapp.ui.theme.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AssetsScreen(viewModel: FinancialViewModel, onAddAsset: () -> Unit = {}, onBack: () -> Unit) {
+fun AssetsScreen(viewModel: FinancialViewModel, onBack: () -> Unit) {
     val assets by viewModel.assets.collectAsState()
     val currentUser by viewModel.currentUser.collectAsState()
     var showAddDialog by remember { mutableStateOf(false) }
@@ -82,7 +82,9 @@ fun AssetsScreen(viewModel: FinancialViewModel, onAddAsset: () -> Unit = {}, onB
         AddAssetDialog(
             onDismiss = { showAddDialog = false },
             onConfirm = { name, type, value, desc ->
-                viewModel.addAsset(name, type, value, currentUser?.churchId ?: 1L, desc)
+                currentUser?.churchId?.let { assignedChurchId ->
+                    viewModel.addAsset(name, type, value, assignedChurchId, desc)
+                }
                 showAddDialog = false
             }
         )

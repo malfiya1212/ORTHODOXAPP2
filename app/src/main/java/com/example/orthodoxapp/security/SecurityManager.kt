@@ -1,51 +1,69 @@
 package com.example.orthodoxapp.security
 
+import android.content.Context
+import com.example.orthodoxapp.data.local.SharedPrefsHelper
 import com.example.orthodoxapp.data.model.User
 import com.example.orthodoxapp.data.model.UserRole
+import com.example.orthodoxapp.utils.Constants
 
-/**
- * Ecclesiastical Security Manager (Production-Grade)
- * 
- * Handles permission-based access control for the church hierarchy.
- * Transitioned from governmental to church structure.
- */
+
 object SecurityManager {
 
     private var authenticatedUser: User? = null
     private var authToken: String? = null
-    private var prefsHelper: com.example.orthodoxapp.data.local.SharedPrefsHelper? = null
+    private var grantedPermissions: Set<String> = emptySet()
+    private var prefsHelper: SharedPrefsHelper? = null
 
-    fun initialize(context: android.content.Context) {
-        prefsHelper = com.example.orthodoxapp.data.local.SharedPrefsHelper(context.applicationContext)
+    fun initialize(context: Context) {
+        prefsHelper = SharedPrefsHelper(context.applicationContext)
         this.authToken = prefsHelper?.getAuthToken()
     }
 
     fun getAuthToken(): String? = authToken
 
-    fun authenticate(user: User, token: String) {
+    fun getAuthenticatedUser(): User? = authenticatedUser
+
+    fun getPermissions(): Set<String> = grantedPermissions
+
+    fun hasPermission(permission: String): Boolean = permission in grantedPermissions
+
+    fun authenticate(user: User, token: String, permissions: Collection<String> = emptyList()) {
         this.authenticatedUser = user
         this.authToken = token
-        
+        this.grantedPermissions = permissions.toSet()
+
         prefsHelper?.saveAuthToken(token)
-        user.id?.let { prefsHelper?.saveUserId(it) }
+        user.id.let { if (it > 0) prefsHelper?.saveUserId(it) }
         user.roleId?.let { prefsHelper?.saveRoleId(it) }
     }
 
     fun logout() {
         this.authenticatedUser = null
         this.authToken = null
+        this.grantedPermissions = emptySet()
         prefsHelper?.clearAll()
     }
 
-    fun isTokenValid(): Boolean = authToken != null
+    fun isTokenValid(): Boolean = !authToken.isNullOrBlank()
 
-    fun getStoredRoleId(): Long {
-        return prefsHelper?.getRoleId() ?: -1L
+    fun getStoredRoleId(): Long = prefsHelper?.getRoleId() ?: -1L
+
+    fun getStoredUserId(): Long = prefsHelper?.getUserId() ?: -1L
+
+    fun saveLanguageCode(code: String) {
+        prefsHelper?.saveLanguageCode(code)
     }
 
-    fun getStoredUserId(): Long {
-        return prefsHelper?.getUserId() ?: -1L
+    fun getLanguageCode(): String = prefsHelper?.getLanguageCode() ?: "EN"
+
+    fun setLocalServerConfig(enabled: Boolean, rawUrl: String) {
+        prefsHelper?.setUseLocalServer(enabled)
+        prefsHelper?.saveLocalServerUrl(rawUrl)
     }
+
+    fun isUseLocalServer(): Boolean = prefsHelper?.isUseLocalServer() ?: false
+
+    fun getLocalServerUrl(): String = prefsHelper?.getLocalServerUrl() ?: ""
 
     enum class Action {
         CREATE, READ, UPDATE, DELETE, APPROVE, EXPORT, AUDIT
@@ -56,35 +74,49 @@ object SecurityManager {
     }
 
     /**
-     * Core Authorization Logic
-     * Ensures Synod has full access, while Diocese and Church are scoped.
+     * Core UI Authorization Logic aligned with the 7 core backend roles.
+     * Note: UI visibility is usability only; backend enforces all permissions and revocations.
      */
     fun canPerform(role: UserRole, action: Action, resource: Resource): Boolean {
-        // Synod Admin is Supreme
         if (role == UserRole.SYNOD_ADMIN) return true
 
         return when (resource) {
             Resource.FINANCIALS -> when (role) {
                 UserRole.DIOCESE_ADMIN -> action in listOf(Action.READ, Action.APPROVE, Action.EXPORT)
-                UserRole.CHURCH_ADMIN -> true
-                UserRole.MEMBER -> action == Action.READ // Can only read own contributions
+                UserRole.INTERMEDIATE_UNIT_ADMIN -> action in listOf(Action.READ, Action.APPROVE, Action.EXPORT)
+                UserRole.CHURCH_ADMIN -> action in listOf(Action.READ, Action.APPROVE, Action.EXPORT)
+                UserRole.TREASURER -> action in listOf(Action.CREATE, Action.READ, Action.UPDATE, Action.EXPORT)
+                UserRole.FINANCIAL_CONTROLLER -> when (action) {
+                    Action.READ, Action.EXPORT -> true
+                    Action.APPROVE -> hasPermission(com.example.orthodoxapp.utils.AppPermissions.APPROVE_TRANSACTIONS)
+                    Action.AUDIT -> hasPermission(com.example.orthodoxapp.utils.AppPermissions.AUDIT_FINANCES)
+                    else -> false
+                }
+                UserRole.MEMBER -> action == Action.READ
                 else -> false
             }
             Resource.USERS -> when (role) {
                 UserRole.CHURCH_ADMIN -> action in listOf(Action.CREATE, Action.READ, Action.UPDATE)
-                UserRole.DIOCESE_ADMIN -> action == Action.READ
+                UserRole.INTERMEDIATE_UNIT_ADMIN,
+                UserRole.DIOCESE_ADMIN -> action in listOf(Action.CREATE, Action.READ)
                 else -> false
             }
-            Resource.DIOCESE -> action == Action.READ // Only Synod can modify Diocese
+            Resource.DIOCESE -> action == Action.READ
             Resource.CHURCH -> when (role) {
-                UserRole.DIOCESE_ADMIN -> action in listOf(Action.CREATE, Action.READ, Action.UPDATE)
+                UserRole.DIOCESE_ADMIN,
+                UserRole.INTERMEDIATE_UNIT_ADMIN -> action in listOf(Action.CREATE, Action.READ, Action.UPDATE)
                 UserRole.CHURCH_ADMIN -> action in listOf(Action.READ, Action.UPDATE)
                 else -> action == Action.READ
             }
-            Resource.AUDIT_LOGS -> role == UserRole.SYNOD_ADMIN
+            Resource.AUDIT_LOGS -> when (role) {
+                UserRole.FINANCIAL_CONTROLLER,
+                UserRole.DIOCESE_ADMIN,
+                UserRole.INTERMEDIATE_UNIT_ADMIN,
+                UserRole.CHURCH_ADMIN -> action in listOf(Action.READ, Action.AUDIT)
+                else -> false
+            }
             Resource.REPORTING -> role != UserRole.MEMBER
-            Resource.SYSTEM_CONFIG -> false // Reserved for Synod
-            else -> false
+            Resource.SYSTEM_CONFIG -> false
         } && (action != Action.DELETE || role == UserRole.SYNOD_ADMIN)
     }
 
@@ -101,29 +133,48 @@ object SecurityManager {
         }
     }
 
-    /**
-     * Scoped Access Verification
-     * Ensures a Church Admin cannot access another church's data.
-     */
-    fun isWithinScope(user: User, targetChurchId: Long? = null, targetDioceseId: Long? = null): Boolean {
+    fun isWithinScope(
+        user: User,
+        targetChurchId: Long? = null,
+        targetDioceseId: Long? = null,
+        targetIntermediateUnitId: Long? = null,
+        targetDepartmentId: Long? = null
+    ): Boolean {
         val role = user.roleId?.let { getRoleFromId(it) } ?: return false
 
         if (role == UserRole.SYNOD_ADMIN) return true
 
+        if (user.departmentId != null && targetDepartmentId != null && user.departmentId != targetDepartmentId) {
+            return false
+        }
+
         return when (role) {
-            UserRole.DIOCESE_ADMIN -> user.dioceseId == targetDioceseId
-            UserRole.CHURCH_ADMIN -> user.churchId == targetChurchId
-            UserRole.MEMBER -> user.churchId == targetChurchId
+            UserRole.DIOCESE_ADMIN -> user.dioceseId != null && user.dioceseId == targetDioceseId
+            UserRole.INTERMEDIATE_UNIT_ADMIN -> user.intermediateUnitId != null && user.intermediateUnitId == targetIntermediateUnitId
+            UserRole.FINANCIAL_CONTROLLER -> when {
+                user.departmentId != null -> user.departmentId == targetDepartmentId
+                user.churchId != null -> user.churchId == targetChurchId
+                user.intermediateUnitId != null -> user.intermediateUnitId == targetIntermediateUnitId
+                user.dioceseId != null -> user.dioceseId == targetDioceseId
+                else -> false
+            }
+            UserRole.CHURCH_ADMIN,
+            UserRole.TREASURER,
+            UserRole.MEMBER -> user.churchId != null && user.churchId == targetChurchId
             else -> false
         }
     }
 
-    private fun getRoleFromId(id: Long): UserRole {
+    fun getRoleFromId(id: Long): UserRole? {
         return when (id) {
-            1L -> UserRole.SYNOD_ADMIN
-            2L -> UserRole.DIOCESE_ADMIN
-            3L -> UserRole.CHURCH_ADMIN
-            else -> UserRole.MEMBER
+            Constants.ROLE_SYNOD_ADMIN -> UserRole.SYNOD_ADMIN
+            Constants.ROLE_DIOCESE_ADMIN -> UserRole.DIOCESE_ADMIN
+            Constants.ROLE_INTERMEDIATE_UNIT_ADMIN -> UserRole.INTERMEDIATE_UNIT_ADMIN
+            Constants.ROLE_CHURCH_ADMIN -> UserRole.CHURCH_ADMIN
+            Constants.ROLE_TREASURER -> UserRole.TREASURER
+            Constants.ROLE_FINANCIAL_CONTROLLER -> UserRole.FINANCIAL_CONTROLLER
+            Constants.ROLE_MEMBER -> UserRole.MEMBER
+            else -> null // Fail closed for unknown role IDs
         }
     }
 }

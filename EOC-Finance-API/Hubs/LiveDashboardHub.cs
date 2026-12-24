@@ -1,22 +1,60 @@
+using EOC.Finance.API.Constants;
+using EOC.Finance.API.Services;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
+using System.Security.Claims;
 using System.Threading.Tasks;
 
 namespace EOC.Finance.API.Hubs
 {
+    [Authorize]
     public class LiveDashboardHub : Hub
     {
-        // Clients connect to this Hub to receive live national financial updates.
-        
+        private readonly IChurchScopeService _scopeService;
+
+        public LiveDashboardHub(IChurchScopeService scopeService)
+        {
+            _scopeService = scopeService;
+        }
+
+        public async Task JoinChurchGroup(string churchId)
+        {
+            if (Context.User == null || !long.TryParse(churchId, out var parsedChurchId) ||
+                !await _scopeService.CanReadChurchFinancialsAsync(Context.User, parsedChurchId))
+            {
+                throw new HubException("Unauthorized to join this church real-time stream.");
+            }
+
+            await Groups.AddToGroupAsync(Context.ConnectionId, $"Church_{parsedChurchId}");
+        }
+
         public async Task JoinDioceseGroup(string dioceseId)
         {
-            // Allows Diocese Admins to subscribe only to live events within their specific region
-            await Groups.AddToGroupAsync(Context.ConnectionId, $"Diocese_{dioceseId}");
+            var userRole = Context.User?.FindFirst(ClaimTypes.Role)?.Value;
+            var userDiocese = Context.User?.FindFirst("DioceseId")?.Value;
+
+            if (userRole == AppRoles.SynodAdmin ||
+                ((userRole is AppRoles.DioceseAdmin or AppRoles.FinancialController) && userDiocese == dioceseId))
+            {
+                await Groups.AddToGroupAsync(Context.ConnectionId, $"Diocese_{dioceseId}");
+            }
+            else
+            {
+                throw new HubException("Unauthorized to join this diocese real-time stream.");
+            }
         }
 
         public async Task JoinNationalGroup()
         {
-            // Super Admins (Synod) subscribe to the national firehose of financial data
-            await Groups.AddToGroupAsync(Context.ConnectionId, "National_Synod");
+            var userRole = Context.User?.FindFirst(ClaimTypes.Role)?.Value;
+            if (userRole == AppRoles.SynodAdmin)
+            {
+                await Groups.AddToGroupAsync(Context.ConnectionId, "National_Synod");
+            }
+            else
+            {
+                throw new HubException("Unauthorized to join national live stream.");
+            }
         }
     }
 

@@ -34,6 +34,11 @@ fun ReportsScreen(
 ) {
     val incomeRecords by viewModel.income.collectAsState()
     val expenseRecords by viewModel.expenses.collectAsState()
+    val serverTotals by viewModel.serverTotals.collectAsState()
+
+    LaunchedEffect(Unit) {
+        viewModel.fetchServerApprovedTotals("ETB")
+    }
     
     var selectedTab by remember { mutableIntStateOf(1) } // 0: Daily, 1: Monthly, 2: Annual
     val tabs = listOf("Daily", "Monthly", "Annual")
@@ -70,9 +75,9 @@ fun ReportsScreen(
     val filteredIncome = incomeRecords.filter { it.status == "APPROVED" && it.date >= startTime }
     val filteredExpense = expenseRecords.filter { it.status == "APPROVED" && it.date >= startTime }
 
-    val totalIncome = filteredIncome.sumOf { it.amount }
-    val totalExpense = filteredExpense.sumOf { it.amount }
-    val net = totalIncome - totalExpense
+    val totalIncome = serverTotals?.approvedIncome ?: filteredIncome.sumOf { it.amount }
+    val totalExpense = serverTotals?.approvedExpenses ?: filteredExpense.sumOf { it.amount }
+    val net = serverTotals?.approvedBalance ?: (totalIncome - totalExpense)
 
     Scaffold(
         modifier = modifier,
@@ -147,11 +152,11 @@ fun ReportsScreen(
                     elevation = CardDefaults.cardElevation(2.dp)
                 ) {
                     Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                        ReportFinancialRow("Total Income", totalIncome, SuccessGreen, Icons.AutoMirrored.Filled.TrendingUp)
+                        ReportFinancialRow("Total Income", totalIncome.toDouble(), SuccessGreen, Icons.AutoMirrored.Filled.TrendingUp)
                         HorizontalDivider(color = Color.LightGray.copy(alpha = 0.3f))
-                        ReportFinancialRow("Total Expense", totalExpense, ErrorRed, Icons.AutoMirrored.Filled.TrendingDown)
+                        ReportFinancialRow("Total Expense", totalExpense.toDouble(), ErrorRed, Icons.AutoMirrored.Filled.TrendingDown)
                         HorizontalDivider(color = Color.LightGray.copy(alpha = 0.3f))
-                        ReportFinancialRow("Net Balance", net, OrthodoxBlue, Icons.Default.AccountBalanceWallet)
+                        ReportFinancialRow("Net Balance", net.toDouble(), OrthodoxBlue, Icons.Default.AccountBalanceWallet)
                     }
                 }
             }
@@ -278,7 +283,7 @@ fun ReportsScreen(
                         ReportTransactionItem(
                             title = record.source,
                             category = record.category ?: "Donation",
-                            amount = record.amount,
+                            amount = record.amount.toDouble(),
                             date = record.date,
                             color = SuccessGreen,
                             icon = Icons.AutoMirrored.Filled.TrendingUp
@@ -297,7 +302,7 @@ fun ReportsScreen(
                         ReportTransactionItem(
                             title = record.description ?: "General Expense",
                             category = record.category,
-                            amount = -record.amount,
+                            amount = -record.amount.toDouble(),
                             date = record.date,
                             color = ErrorRed,
                             icon = Icons.AutoMirrored.Filled.TrendingDown
